@@ -1,491 +1,566 @@
-// png-squeeze: lossless PNG re-encoder. Reads each 1280x720 RGBA stored PNG from
-// /input/<id>/image.png and writes the smallest lossless PNG it can to
-// /output/<id>/image.png, inside one 60-second run for the whole set of 8.
-//
-// Approach (all decisions data-dependent, so two runs write identical bytes):
-//   1. Decode the input PNG (own decoder: chunk walk, CRC check, zlib inflate,
-//      row unfiltering) to exact RGBA pixels.
-//   2. Analyse the pixels: opaque? grey? how many distinct RGBA colours?
-//      Candidate colour forms: palette (type 3, <=256 colours, tried in count
-//      order and in luminance order), grey (type 0), grey+alpha (type 4),
-//      RGB (type 2, with a tRNS key when there is a single transparent value),
-//      RGBA (type 6).
-//   3. Screen every candidate form x filter choice with one zlib level-6 pass
-//      and keep the smallest (PLTE/tRNS chunk overhead included).
-//   4. On the winning form, re-choose each row's filter by true cost: deflate
-//      the row (level 4, 32 KiB of preceding output as dictionary) under each
-//      of the five filters and keep the shortest.
-//   5. Final encode at zlib level 9, trying memLevel 8 and 9 with the
-//      default and the filtered strategies (memLevel 9 is worse than 8 on
-//      most of these images, but wins on some; the filtered strategy wins
-//      big on others), and keep the smallest stream.
-//
-// Only Node built-ins (fs, path, zlib) are used. No network, no randomness.
+// Shrink each stored screenshot PNG to the smallest lossless file that still
+// decodes to the very same pixels. The runner hands us a folder of 1280x720
+// RGBA pictures under the input root and expects one re-encoded picture per
+// id under the output root, all eight done well inside sixty seconds.
+// How a picture gets squeezed, in plain terms: first the file is decoded to
+// raw RGBA with our own reader, then the pixels are studied to see which
+// colour layout fits them best (a palette when few colours show up, grey or
+// grey-plus-alpha for monochrome shots, plain RGB when only one see-through
+// value exists, full RGBA otherwise). Every layout is tried against several
+// row-filter rules at a middling compression level, the best few are kept,
+// the winning layout gets its row filters re-picked by measuring the true
+// compressed size of each row, and the survivors are squeezed once more at
+// the strongest level with a couple of memory and strategy settings. The
+// smallest result wins, and because every choice follows from the pixels
+// alone, running the program twice writes identical bytes.
+// Nothing here reaches the network, nothing rolls dice, and only the Node
+// standard library is touched.
 
-import { deflateSync, inflateSync, constants as zlibConstants } from 'node:zlib';
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import * as zlib from 'node:zlib';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const inRoot = process.env['MAKEFUN_INPUT_DIR'] ?? '/input';
+const outRoot = process.env['MAKEFUN_OUTPUT_DIR'] ?? '/output';
 
-// ---------------------------------------------------------------- PNG basics
+const MAGIC = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-const PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
+// CRC-32 (the reflected flavour PNG uses), table-driven for speed.
+function buildCrcTable(): Uint32Array {
+  const tab = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let cur = n;
+    for (let k = 0; k < 8; k += 1) {
+      cur = (cur & 1) !== 0 ? 0xedb88320 ^ (cur >>> 1) : cur >>> 1;
+    } // bit loop
+    tab[n] = cur;
+  } // table row
+  return tab;
+} // crc table builder
+const crcTab = buildCrcTable();
 
-const CRC_TABLE: Int32Array = (() => {
-  const t = new Int32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c;
-  }
-  return t;
-})();
+function crcOf(buf: Uint8Array, from: number, to: number): number {
+  let acc = 0xffffffff;
+  for (let i = from; i < to; i += 1) acc = crcTab[(acc ^ buf[i]) & 0xff] ^ (acc >>> 8);
+  return (acc ^ 0xffffffff) >>> 0;
+} // crc value
 
-function crc32(bytes: Uint8Array, start: number, end: number): number {
-  let c = -1;
-  for (let i = start; i < end; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ -1) >>> 0;
-}
+// One PNG chunk: four-byte big-endian length, four ASCII tag bytes, the
+// payload, then the CRC of tag plus payload, also big-endian.
+function packChunk(tag: string, payload: Uint8Array): Buffer {
+  const chunk = Buffer.alloc(12 + payload.length);
+  chunk.writeUInt32BE(payload.length, 0);
+  chunk.write(tag, 4, 4, 'ascii');
+  chunk.set(payload, 8);
+  chunk.writeUInt32BE(crcOf(chunk, 4, 8 + payload.length), 8 + payload.length);
+  return chunk;
+} // chunk packed
 
-function chunkBytes(type: string, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(12 + data.length);
-  const v = new DataView(out.buffer);
-  v.setUint32(0, data.length);
-  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
-  out.set(data, 8);
-  v.setUint32(8 + data.length, crc32(out, 4, 8 + data.length));
-  return out;
-}
+function headerPayload(w: number, h: number, ct: number): Buffer {
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(w, 0);
+  head.writeUInt32BE(h, 4);
+  head[8] = 8;
+  head[9] = ct;
+  return head;
+} // header bytes
 
-function ihdrData(width: number, height: number, colourType: number): Uint8Array {
-  const d = new Uint8Array(13);
-  const v = new DataView(d.buffer);
-  v.setUint32(0, width);
-  v.setUint32(4, height);
-  d[8] = 8;
-  d[9] = colourType;
-  return d;
-}
+function buildPng(w: number, h: number, ct: number, pal: Uint8Array | null, trns: Uint8Array | null, idat: Uint8Array): Buffer {
+  const pieces: Buffer[] = [Buffer.from(MAGIC), packChunk('IHDR', headerPayload(w, h, ct))];
+  if (pal !== null) pieces.push(packChunk('PLTE', pal));
+  if (trns !== null) pieces.push(packChunk('tRNS', trns));
+  pieces.push(packChunk('IDAT', idat));
+  pieces.push(packChunk('IEND', new Uint8Array(0)));
+  return Buffer.concat(pieces);
+} // png assembled
 
-function assemblePng(width: number, height: number, colourType: number, plte: Uint8Array | null, trns: Uint8Array | null, idat: Uint8Array): Uint8Array {
-  const parts: Uint8Array[] = [Uint8Array.from(PNG_SIG), chunkBytes('IHDR', ihdrData(width, height, colourType))];
-  if (plte !== null) parts.push(chunkBytes('PLTE', plte));
-  if (trns !== null) parts.push(chunkBytes('tRNS', trns));
-  parts.push(chunkBytes('IDAT', idat));
-  parts.push(chunkBytes('IEND', new Uint8Array(0)));
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
-}
+// The Paeth predictor: of the three neighbours, pick the one closest to
+// left + up - upLeft.
+function paethPick(left: number, up: number, upLeft: number): number {
+  const guess = left + up - upLeft;
+  const dl = Math.abs(guess - left);
+  const du = Math.abs(guess - up);
+  const dc = Math.abs(guess - upLeft);
+  if (dl <= du && dl <= dc) return left;
+  return du <= dc ? up : upLeft;
+} // paeth choice
 
-// ---------------------------------------------------------------- PNG decode
+type Picture = { w: number; h: number; px: Uint8Array };
 
-function paethPredict(a: number, b: number, c: number): number {
-  const p = a + b - c;
-  const pa = Math.abs(p - a);
-  const pb = Math.abs(p - b);
-  const pc = Math.abs(p - c);
-  if (pa <= pb && pa <= pc) return a;
-  return pb <= pc ? b : c;
-}
+// Undo the five PNG row filters on the inflated scanlines.
+function unfilterRows(raw: Uint8Array, w: number, h: number, bpp: number): Uint8Array {
+  const stride = w * bpp;
+  const samples = new Uint8Array(h * stride);
+  for (let y = 0; y < h; y += 1) {
+    const kind = raw[y * (stride + 1)];
+    const srcAt = y * (stride + 1) + 1;
+    const dstAt = y * stride;
+    const prevAt = dstAt - stride;
+    switch (kind) {
+      case 0:
+        samples.set(raw.subarray(srcAt, srcAt + stride), dstAt);
+        break;
+      case 1:
+        for (let i = 0; i < stride; i += 1) {
+          const l = i >= bpp ? samples[dstAt + i - bpp] : 0;
+          samples[dstAt + i] = (raw[srcAt + i] + l) & 0xff;
+        } // sub row
+        break;
+      case 2:
+        for (let i = 0; i < stride; i += 1) {
+          const u = y > 0 ? samples[prevAt + i] : 0;
+          samples[dstAt + i] = (raw[srcAt + i] + u) & 0xff;
+        } // up row
+        break;
+      case 3:
+        for (let i = 0; i < stride; i += 1) {
+          const l = i >= bpp ? samples[dstAt + i - bpp] : 0;
+          const u = y > 0 ? samples[prevAt + i] : 0;
+          samples[dstAt + i] = (raw[srcAt + i] + ((l + u) >> 1)) & 0xff;
+        } // average row
+        break;
+      case 4:
+        for (let i = 0; i < stride; i += 1) {
+          const l = i >= bpp ? samples[dstAt + i - bpp] : 0;
+          const u = y > 0 ? samples[prevAt + i] : 0;
+          const c = y > 0 && i >= bpp ? samples[prevAt + i - bpp] : 0;
+          samples[dstAt + i] = (raw[srcAt + i] + paethPick(l, u, c)) & 0xff;
+        } // paeth row
+        break;
+      default:
+        throw new Error('row filter not recognised: ' + kind);
+    } // filter switch
+  } // row loop
+  return samples;
+} // rows unfiltered
 
-interface DecodedImage { width: number; height: number; rgba: Uint8Array }
+// Expand decoded samples of any colour type to plain RGBA pixels.
+function toRgba(samples: Uint8Array, w: number, h: number, ct: number, pal: Uint8Array | null, trns: Uint8Array | null): Uint8Array {
+  const total = w * h;
+  const px = new Uint8Array(total * 4);
+  if (ct === 6) {
+    px.set(samples);
+    return px;
+  } // already RGBA
+  if (ct === 2) {
+    let tkey = -1;
+    if (trns !== null) tkey = (trns[1] << 16) | (trns[3] << 8) | trns[5];
+    for (let p = 0; p < total; p += 1) {
+      const s = p * 3;
+      const d = p * 4;
+      px[d] = samples[s];
+      px[d + 1] = samples[s + 1];
+      px[d + 2] = samples[s + 2];
+      px[d + 3] = ((samples[s] << 16) | (samples[s + 1] << 8) | samples[s + 2]) === tkey ? 0 : 255;
+    } // rgb pixels
+    return px;
+  } // rgb
+  if (ct === 0) {
+    let tkey = -1;
+    if (trns !== null) tkey = trns[1];
+    for (let p = 0; p < total; p += 1) {
+      const g = samples[p];
+      const d = p * 4;
+      px[d] = g;
+      px[d + 1] = g;
+      px[d + 2] = g;
+      px[d + 3] = g === tkey ? 0 : 255;
+    } // grey pixels
+    return px;
+  } // grey
+  if (ct === 4) {
+    for (let p = 0; p < total; p += 1) {
+      const s = p * 2;
+      const d = p * 4;
+      px[d] = samples[s];
+      px[d + 1] = samples[s];
+      px[d + 2] = samples[s];
+      px[d + 3] = samples[s + 1];
+    } // grey plus alpha pixels
+    return px;
+  } // grey alpha
+  if (pal === null) throw new Error('indexed picture arrived with no palette');
+  const entries = pal.length / 3;
+  for (let p = 0; p < total; p += 1) {
+    const e = samples[p];
+    if (e >= entries) throw new Error('palette index out of range: ' + e);
+    const d = p * 4;
+    px[d] = pal[e * 3];
+    px[d + 1] = pal[e * 3 + 1];
+    px[d + 2] = pal[e * 3 + 2];
+    px[d + 3] = trns !== null && e < trns.length ? trns[e] : 255;
+  } // indexed pixels
+  return px;
+} // rgba ready
 
-function decodePng(bytes: Uint8Array): DecodedImage {
-  for (let i = 0; i < 8; i++) if (bytes[i] !== PNG_SIG[i]) throw new Error('bad PNG signature');
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let at = 8;
-  let width = 0;
-  let height = 0;
-  let colourType = -1;
-  let palette: Uint8Array | null = null;
-  let trns: Uint8Array | null = null;
-  const idatParts: Uint8Array[] = [];
-  let ended = false;
-  while (at < bytes.length) {
-    if (ended) throw new Error('bytes after IEND');
-    const len = view.getUint32(at);
-    const type = String.fromCharCode(bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]);
-    if (crc32(bytes, at + 4, at + 8 + len) !== view.getUint32(at + 8 + len)) throw new Error('bad CRC in ' + type);
-    const data = bytes.subarray(at + 8, at + 8 + len);
-    at += 12 + len;
-    if (type === 'IHDR') {
-      const dv = new DataView(data.buffer, data.byteOffset, 13);
-      width = dv.getUint32(0);
-      height = dv.getUint32(4);
-      if (data[8] !== 8 || data[12] !== 0) throw new Error('unsupported IHDR');
-      colourType = data[9];
-    } else if (type === 'PLTE') {
-      palette = data;
-    } else if (type === 'tRNS') {
-      trns = data;
-    } else if (type === 'IDAT') {
-      idatParts.push(data);
-    } else if (type === 'IEND') {
-      ended = true;
-    } else {
-      throw new Error('unexpected chunk ' + type);
-    }
-  }
-  if (!ended || idatParts.length === 0) throw new Error('truncated PNG');
-  const channelsByType: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
-  const bpp = channelsByType[colourType];
-  if (bpp === undefined) throw new Error('unsupported colour type ' + colourType);
-  const stride = width * bpp;
-  const raw = inflateSync(Buffer.concat(idatParts.map((p) => Buffer.from(p))));
-  const expected = height * (stride + 1);
-  if (raw.length !== expected) throw new Error('inflate length mismatch');
-  const samples = new Uint8Array(height * stride);
-  for (let y = 0; y < height; y++) {
-    const ft = raw[y * (stride + 1)];
-    const src = y * (stride + 1) + 1;
-    const o = y * stride;
-    const p = o - stride;
-    if (ft === 0) {
-      samples.set(raw.subarray(src, src + stride), o);
-    } else if (ft === 1) {
-      for (let i = 0; i < stride; i++) samples[o + i] = (raw[src + i] + (i >= bpp ? samples[o + i - bpp] : 0)) & 0xff;
-    } else if (ft === 2) {
-      for (let i = 0; i < stride; i++) samples[o + i] = (raw[src + i] + (y > 0 ? samples[p + i] : 0)) & 0xff;
-    } else if (ft === 3) {
-      for (let i = 0; i < stride; i++) {
-        samples[o + i] = (raw[src + i] + ((((i >= bpp ? samples[o + i - bpp] : 0) + (y > 0 ? samples[p + i] : 0)) >> 1))) & 0xff;
-      }
-    } else if (ft === 4) {
-      for (let i = 0; i < stride; i++) {
-        const a = i >= bpp ? samples[o + i - bpp] : 0;
-        const b = y > 0 ? samples[p + i] : 0;
-        const c = y > 0 && i >= bpp ? samples[p + i - bpp] : 0;
-        samples[o + i] = (raw[src + i] + paethPredict(a, b, c)) & 0xff;
-      }
-    } else {
-      throw new Error('bad filter type ' + ft);
-    }
-  }
-  const n = width * height;
-  const rgba = new Uint8Array(n * 4);
-  if (colourType === 6) {
-    rgba.set(samples);
-  } else if (colourType === 2) {
-    const key = trns === null ? -1 : (trns[1] << 16) | (trns[3] << 8) | trns[5];
-    for (let i = 0, s = 0, d = 0; i < n; i++, s += 3, d += 4) {
-      rgba[d] = samples[s]; rgba[d + 1] = samples[s + 1]; rgba[d + 2] = samples[s + 2];
-      rgba[d + 3] = ((samples[s] << 16) | (samples[s + 1] << 8) | samples[s + 2]) === key ? 0 : 255;
-    }
-  } else if (colourType === 0) {
-    const key = trns === null ? -1 : trns[1];
-    for (let i = 0, d = 0; i < n; i++, d += 4) {
-      const g = samples[i];
-      rgba[d] = g; rgba[d + 1] = g; rgba[d + 2] = g;
-      rgba[d + 3] = g === key ? 0 : 255;
-    }
-  } else if (colourType === 4) {
-    for (let i = 0, s = 0, d = 0; i < n; i++, s += 2, d += 4) {
-      rgba[d] = samples[s]; rgba[d + 1] = samples[s]; rgba[d + 2] = samples[s];
-      rgba[d + 3] = samples[s + 1];
-    }
-  } else {
-    if (palette === null) throw new Error('palette image without PLTE');
-    const entries = palette.length / 3;
-    for (let i = 0, d = 0; i < n; i++, d += 4) {
-      const e = samples[i];
-      rgba[d] = palette[e * 3]; rgba[d + 1] = palette[e * 3 + 1]; rgba[d + 2] = palette[e * 3 + 2];
-      rgba[d + 3] = trns !== null && e < trns.length ? trns[e] : 255;
-    }
-  }
-  return { width, height, rgba };
-}
+function readPng(data: Uint8Array): Picture {
+  for (let i = 0; i < 8; i += 1) {
+    if (data[i] !== MAGIC[i]) throw new Error('input is not a PNG file');
+  } // signature check
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let pos = 8;
+  let w = 0;
+  let h = 0;
+  let ct = -1;
+  let pal: Uint8Array | null = null;
+  let trns = null as Uint8Array | null;
+  const idatBits: Uint8Array[] = [];
+  let finished = false;
+  while (pos < data.length) {
+    if (finished) throw new Error('trailing bytes after the IEND chunk');
+    const len = view.getUint32(pos);
+    const tag = String.fromCharCode(data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]);
+    if (crcOf(data, pos + 4, pos + 8 + len) !== view.getUint32(pos + 8 + len)) {
+      throw new Error('chunk checksum mismatch in ' + tag);
+    } // crc guard
+    const payload = data.subarray(pos + 8, pos + 8 + len);
+    pos += 12 + len;
+    if (tag === 'IHDR') {
+      const dv = new DataView(payload.buffer, payload.byteOffset, 13);
+      w = dv.getUint32(0);
+      h = dv.getUint32(4);
+      if (payload[8] !== 8 || payload[12] !== 0) throw new Error('bit depth or interlace not handled');
+      ct = payload[9];
+    } else if (tag === 'PLTE') {
+      pal = payload;
+    } else if (tag === 'tRNS') {
+      trns = payload;
+    } else if (tag === 'IDAT') {
+      idatBits.push(payload);
+    } else if (tag === 'IEND') {
+      finished = true;
+    } else { // unknown chunk
+      throw new Error('chunk not supported here: ' + tag);
+    } // chunk dispatch
+  } // chunk walk
+  if (!finished || idatBits.length === 0) throw new Error('PNG ends before its picture data');
+  const perType: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+  const bpp = perType[ct];
+  if (bpp === undefined) throw new Error('colour type not handled: ' + ct);
+  const stride = w * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idatBits));
+  if (raw.length !== h * (stride + 1)) throw new Error('inflated size does not match the dimensions');
+  const samples = unfilterRows(raw, w, h, bpp);
+  return { w, h, px: toRgba(samples, w, h, ct, pal, trns) };
+} // png read
 
-// ---------------------------------------------------------------- filters
+// Apply one PNG row filter to a scanline, writing the filtered bytes out.
+function filterLine(kind: number, line: Uint8Array, above: Uint8Array | null, bpp: number, dest: Uint8Array): void {
+  const n = line.length;
+  switch (kind) {
+    case 0:
+      dest.set(line);
+      break;
+    case 1:
+      for (let i = 0; i < n; i += 1) dest[i] = (line[i] - (i >= bpp ? line[i - bpp] : 0)) & 0xff;
+      break;
+    case 2:
+      for (let i = 0; i < n; i += 1) dest[i] = (line[i] - (above === null ? 0 : above[i])) & 0xff;
+      break;
+    case 3:
+      for (let i = 0; i < n; i += 1) {
+        dest[i] = (line[i] - (((i >= bpp ? line[i - bpp] : 0) + (above === null ? 0 : above[i])) >> 1)) & 0xff;
+      } // average filter
+      break;
+    default:
+      for (let i = 0; i < n; i += 1) {
+        const l = i >= bpp ? line[i - bpp] : 0;
+        const u = above === null ? 0 : above[i];
+        const c = above !== null && i >= bpp ? above[i - bpp] : 0;
+        dest[i] = (line[i] - paethPick(l, u, c)) & 0xff;
+      } // paeth filter
+      break;
+  } // filter kind
+} // line filtered
 
-function filterRowInto(type: number, cur: Uint8Array, prev: Uint8Array | null, bpp: number, out: Uint8Array): void {
-  const n = cur.length;
-  if (type === 0) {
-    out.set(cur);
-  } else if (type === 1) {
-    for (let i = 0; i < n; i++) out[i] = (cur[i] - (i >= bpp ? cur[i - bpp] : 0)) & 0xff;
-  } else if (type === 2) {
-    for (let i = 0; i < n; i++) out[i] = (cur[i] - (prev === null ? 0 : prev[i])) & 0xff;
-  } else if (type === 3) {
-    for (let i = 0; i < n; i++) out[i] = (cur[i] - (((i >= bpp ? cur[i - bpp] : 0) + (prev === null ? 0 : prev[i])) >> 1)) & 0xff;
-  } else {
-    for (let i = 0; i < n; i++) {
-      const a = i >= bpp ? cur[i - bpp] : 0;
-      const b = prev === null ? 0 : prev[i];
-      const c = prev !== null && i >= bpp ? prev[i - bpp] : 0;
-      out[i] = (cur[i] - paethPredict(a, b, c)) & 0xff;
-    }
-  }
-}
+// Rough cost guess for a filtered row: bytes near zero are cheap to squeeze,
+// so add up each byte's distance from zero (wrapping past 127 back down).
+function lineRoughness(row: Uint8Array): number {
+  let sum = 0;
+  for (const v of row) sum += v < 128 ? v : 256 - v;
+  return sum;
+} // roughness total
 
-function signedAbsSum(row: Uint8Array): number {
-  let s = 0;
-  for (let i = 0; i < row.length; i++) {
-    const v = row[i];
-    s += v < 128 ? v : 256 - v;
-  }
-  return s;
-}
+// How many different adjacent byte pairs a filtered row holds; fewer
+// distinct pairs usually means the compressor finds more repeats.
+function pairVariety(row: Uint8Array): number {
+  const seenPairs = new Set<number>();
+  for (let i = 1; i < row.length; i += 1) seenPairs.add((row[i - 1] << 8) | row[i]);
+  return seenPairs.size;
+} // pair count
 
-function distinctPairs(row: Uint8Array, seen: Uint32Array, stamp: number): number {
-  let n = 0;
-  for (let i = 1; i < row.length; i++) {
-    const pair = (row[i - 1] << 8) | row[i];
-    if (seen[pair] !== stamp) { seen[pair] = stamp; n++; }
-  }
-  return n;
-}
+type FilterMode = number | 'minsum' | 'pairs' | 'brute';
 
-// Filter a whole image's samples by one rule. choice: 0..4 fixed, or
-// 'minsum' | 'pairs' | 'brute' (per-row true deflate cost at level 4 with a
-// 32 KiB dictionary of the bytes already written).
-type FilterChoice = number | 'minsum' | 'pairs' | 'brute';
+// Filter every row of a picture's samples. A number picks one filter for all
+// rows; 'minsum' and 'pairs' pick per row by the cheap guesses above, and
+// 'brute' picks per row by really compressing each candidate row at level 4
+// with the bytes already written as its dictionary.
+function filterAll(samples: Uint8Array, w: number, h: number, bpp: number, mode: FilterMode): Uint8Array {
+  const stride = w * bpp;
+  const filtered = new Uint8Array(h * (stride + 1));
+  const bench: Uint8Array[] = [];
+  for (let t = 0; t < 5; t += 1) bench.push(new Uint8Array(stride + 1));
+  for (let y = 0; y < h; y += 1) {
+    const line = samples.subarray(y * stride, (y + 1) * stride);
+    const above = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const rowAt = y * (stride + 1);
+    if (typeof mode === 'number') {
+      filtered[rowAt] = mode;
+      filterLine(mode, line, above, bpp, filtered.subarray(rowAt + 1, rowAt + 1 + stride));
+      continue; // one filter for the whole picture
+    } // fixed plan
+    let pick = 0;
+    let best = Number.POSITIVE_INFINITY;
+    for (let t = 0; t < 5; t += 1) {
+      bench[t][0] = t;
+      filterLine(t, line, above, bpp, bench[t].subarray(1));
+      let cost = 0;
+      if (mode === 'minsum') cost = lineRoughness(bench[t].subarray(1));
+      else if (mode === 'pairs') cost = pairVariety(bench[t].subarray(1));
+      else { // true-cost mode
+        const start = Math.max(0, rowAt - 32768);
+        const dict = filtered.subarray(start, rowAt);
+        cost = dict.length === 0
+          ? zlib.deflateSync(bench[t], { level: 4, memLevel: 8 }).length
+          : zlib.deflateSync(bench[t], { level: 4, memLevel: 8, dictionary: dict }).length;
+      } // cost by mode
+      if (cost < best) {
+        best = cost;
+        pick = t;
+      } // keep the cheapest filter
+    } // five candidates
+    filtered[rowAt] = pick;
+    filtered.set(bench[pick].subarray(1), rowAt + 1);
+  } // row loop
+  return filtered;
+} // rows filtered
 
-function filterSamples(samples: Uint8Array, width: number, height: number, bpp: number, choice: FilterChoice): Uint8Array {
-  const stride = width * bpp;
-  const raw = new Uint8Array(height * (stride + 1));
-  const trial: Uint8Array[] = [];
-  for (let t = 0; t < 5; t++) trial.push(new Uint8Array(stride + 1));
-  const seen = new Uint32Array(65536);
-  let stamp = 0;
-  for (let y = 0; y < height; y++) {
-    const cur = samples.subarray(y * stride, (y + 1) * stride);
-    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
-    const at = y * (stride + 1);
-    if (typeof choice === 'number') {
-      raw[at] = choice;
-      filterRowInto(choice, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
-      continue;
-    }
-    let type = 0;
-    let best = Infinity;
-    for (let t = 0; t < 5; t++) {
-      trial[t][0] = t;
-      filterRowInto(t, cur, prev, bpp, trial[t].subarray(1));
-      let cost: number;
-      if (choice === 'minsum') cost = signedAbsSum(trial[t].subarray(1));
-      else if (choice === 'pairs') cost = distinctPairs(trial[t].subarray(1), seen, ++stamp);
-      else {
-        const ctxStart = Math.max(0, at - 32768);
-        const dict = raw.subarray(ctxStart, at);
-        cost = deflateSync(trial[t], dict.length === 0
-          ? { level: 4, memLevel: 8 }
-          : { level: 4, memLevel: 8, dictionary: dict }).length;
-      }
-      if (cost < best) { best = cost; type = t; }
-    }
-    raw[at] = type;
-    raw.set(trial[type].subarray(1), at + 1);
-  }
-  return raw;
-}
+type Swatch = { r: number; g: number; b: number; a: number; key: number; n: number };
 
-// ---------------------------------------------------------------- analysis
+// Study the pixels: fully opaque throughout? monochrome throughout? And,
+// when the picture uses at most 256 distinct colours, list them with their
+// counts in first-appearance order.
+function survey(px: Uint8Array): { solid: boolean; gray: boolean; swatches: Swatch[] | null } {
+  let solid = true;
+  let gray = true;
+  const tally = new Map<number, number>();
+  let overflow = false;
+  for (let d = 0; d < px.length; d += 4) {
+    if (px[d + 3] !== 255) solid = false;
+    if (px[d] !== px[d + 1] || px[d] !== px[d + 2]) gray = false;
+    if (!overflow) {
+      const key = ((px[d] << 24) | (px[d + 1] << 16) | (px[d + 2] << 8) | px[d + 3]) >>> 0;
+      const prev = tally.get(key);
+      if (prev === undefined) {
+        if (tally.size === 256) overflow = true;
+        else tally.set(key, 1);
+      } else { // seen before
+        tally.set(key, prev + 1);
+      } // tally branch
+    } // counting, until too many colours
+  } // pixel scan
+  if (overflow) return { solid, gray, swatches: null };
+  const swatches: Swatch[] = [];
+  for (const [key, n] of tally) {
+    swatches.push({ r: (key >>> 24) & 0xff, g: (key >>> 16) & 0xff, b: (key >>> 8) & 0xff, a: key & 0xff, key, n });
+  } // swatch list
+  return { solid, gray, swatches };
+} // survey done
 
-interface Colour { r: number; g: number; b: number; a: number; word: number; count: number }
+// The one see-through value that could stand in as a tRNS key, or null when
+// the picture has no single such value: every partly transparent pixel must
+// be fully clear of that one value, and no opaque pixel may share the value.
+function loneClearValue(px: Uint8Array, gray: boolean): number | null {
+  let found = -1;
+  for (let d = 0; d < px.length; d += 4) {
+    const al = px[d + 3];
+    if (al === 255) continue;
+    if (al !== 0) return null;
+    const v = gray ? px[d] : (px[d] << 16) | (px[d + 1] << 8) | px[d + 2];
+    if (found === -1) found = v;
+    else if (found !== v) return null;
+  } // first pass over see-through pixels
+  if (found === -1) return null;
+  for (let d = 0; d < px.length; d += 4) {
+    if (px[d + 3] !== 255) continue;
+    const v = gray ? px[d] : (px[d] << 16) | (px[d + 1] << 8) | px[d + 2];
+    if (v === found) return null;
+  } // opaque pixels must not share the value
+  return found;
+} // clear value found
 
-function analyse(rgba: Uint8Array): { opaque: boolean; grey: boolean; colours: Colour[] | null } {
-  const n = rgba.length >>> 2;
-  let opaque = true;
-  let grey = true;
-  const counts = new Map<number, number>();
-  let many = false;
-  for (let i = 0, d = 0; i < n; i++, d += 4) {
-    if (rgba[d + 3] !== 255) opaque = false;
-    if (rgba[d] !== rgba[d + 1] || rgba[d] !== rgba[d + 2]) grey = false;
-    if (!many) {
-      const word = ((rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3]) >>> 0;
-      const k = counts.get(word);
-      if (k === undefined) {
-        if (counts.size === 256) many = true;
-        else counts.set(word, 1);
-      } else counts.set(word, k + 1);
-    }
-  }
-  if (many) return { opaque, grey, colours: null };
-  const colours: Colour[] = [];
-  for (const [word, count] of counts) {
-    colours.push({ r: (word >>> 24) & 0xff, g: (word >>> 16) & 0xff, b: (word >>> 8) & 0xff, a: word & 0xff, word, count });
-  }
-  return { opaque, grey, colours };
-}
+type Layout = {
+  ct: number; bpp: number;
+  data: Uint8Array;
+  pal: Uint8Array | null; trns: Uint8Array | null;
+  plans: FilterMode[];
+}; // layout shape
 
-// The single fully-transparent value usable as a tRNS key, or null: every
-// non-opaque pixel must be alpha 0 of that one value, and no opaque pixel
-// may share the value.
-function transparentKey(rgba: Uint8Array, grey: boolean): number | null {
-  let key = -1;
-  for (let d = 0; d < rgba.length; d += 4) {
-    const a = rgba[d + 3];
-    if (a === 255) continue;
-    if (a !== 0) return null;
-    const v = grey ? rgba[d] : (rgba[d] << 16) | (rgba[d + 1] << 8) | rgba[d + 2];
-    if (key === -1) key = v;
-    else if (key !== v) return null;
-  }
-  if (key === -1) return null;
-  for (let d = 0; d < rgba.length; d += 4) {
-    if (rgba[d + 3] !== 255) continue;
-    const v = grey ? rgba[d] : (rgba[d] << 16) | (rgba[d + 1] << 8) | rgba[d + 2];
-    if (v === key) return null;
-  }
-  return key;
-}
+// Build the palette layout for a picture: order the colours, lay out the
+// PLTE bytes, collect the alpha bytes for tRNS, and map every pixel to its
+// palette slot. See-through colours sort first (by alpha), opaque ones
+// after; within each group the order is by brightness when byLuma is set,
+// otherwise by how often the colour appears.
+function paletted(px: Uint8Array, swatches: Swatch[], byLuma: boolean): Layout {
+  const luma = (s: Swatch): number => s.r * 299 + s.g * 587 + s.b * 114;
+  const entries = [...swatches].sort((p, q) => {
+    const pg = p.a === 255 ? 1 : 0;
+    const qg = q.a === 255 ? 1 : 0;
+    if (pg !== qg) return pg - qg;
+    if (pg === 0 && p.a !== q.a) return p.a - q.a;
+    if (byLuma) {
+      const dl = luma(p) - luma(q);
+      return dl !== 0 ? dl : p.key - q.key;
+    } // brightness order
+    if (p.n !== q.n) return q.n - p.n;
+    return p.key - q.key;
+  }); // palette ordering
+  const slot = new Map<number, number>();
+  entries.forEach((s, i) => slot.set(s.key, i));
+  const pal = new Uint8Array(entries.length * 3);
+  let clearCount = 0;
+  entries.forEach((s, i) => {
+    pal[i * 3] = s.r;
+    pal[i * 3 + 1] = s.g;
+    pal[i * 3 + 2] = s.b;
+    if (s.a !== 255) clearCount = i + 1;
+  }); // palette bytes and clear run
+  const trns = clearCount === 0 ? null : Uint8Array.from(entries.slice(0, clearCount), (s) => s.a);
+  const total = px.length / 4;
+  const idx = new Uint8Array(total);
+  for (let p = 0, d = 0; p < total; p += 1, d += 4) {
+    const key = ((px[d] << 24) | (px[d + 1] << 16) | (px[d + 2] << 8) | px[d + 3]) >>> 0;
+    idx[p] = slot.get(key)!;
+  } // pixel to slot mapping
+  return { // palette layout
+    ct: 3,
+    bpp: 1,
+    data: idx,
+    pal,
+    trns,
+    plans: byLuma ? [0, 'minsum'] : [0],
+  }; // palette layout built
+} // paletted done
 
-interface Form {
-  colourType: number;
-  bpp: number;
-  samples: Uint8Array;
-  plte: Uint8Array | null;
-  trns: Uint8Array | null;
-  filters: FilterChoice[];
-}
+// Pull the plain channel bytes for a direct (non-palette) layout out of RGBA.
+function extractChannels(px: Uint8Array, ct: number): Uint8Array {
+  const total = px.length / 4;
+  const perType: Record<number, number> = { 0: 1, 4: 2, 2: 3, 6: 4 };
+  const ch = perType[ct]!;
+  if (ct === 6) return px;
+  const channels = new Uint8Array(total * ch);
+  for (let p = 0, d = 0, s = 0; p < total; p += 1, d += 4, s += ch) {
+    if (ct === 0) channels[s] = px[d];
+    else if (ct === 4) {
+      channels[s] = px[d];
+      channels[s + 1] = px[d + 3];
+    } else { // rgb channels
+      channels[s] = px[d];
+      channels[s + 1] = px[d + 1];
+      channels[s + 2] = px[d + 2];
+    } // channel pick
+  } // channel loop
+  return channels;
+} // channels pulled
 
-function paletteForm(rgba: Uint8Array, colours: Colour[], order: 'count' | 'luminance'): Form {
-  const lum = (c: Colour): number => 299 * c.r + 587 * c.g + 114 * c.b;
-  const entries = [...colours].sort((x, y) => {
-    const tx = x.a === 255 ? 1 : 0;
-    const ty = y.a === 255 ? 1 : 0;
-    if (tx !== ty) return tx - ty;
-    if (tx === 0 && x.a !== y.a) return x.a - y.a;
-    if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
-    return y.count - x.count || x.word - y.word;
-  });
-  const index = new Map<number, number>();
-  entries.forEach((c, i) => index.set(c.word, i));
-  const plte = new Uint8Array(entries.length * 3);
-  let transparent = 0;
-  entries.forEach((c, i) => {
-    plte[i * 3] = c.r; plte[i * 3 + 1] = c.g; plte[i * 3 + 2] = c.b;
-    if (c.a !== 255) transparent = i + 1;
-  });
-  const trns = transparent === 0 ? null : Uint8Array.from(entries.slice(0, transparent), (c) => c.a);
-  const n = rgba.length >>> 2;
-  const indices = new Uint8Array(n);
-  for (let i = 0, d = 0; i < n; i++, d += 4) {
-    const word = ((rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3]) >>> 0;
-    indices[i] = index.get(word)!;
-  }
-  return {
-    colourType: 3, bpp: 1, samples: indices, plte, trns,
-    filters: order === 'count' ? [0] : [0, 'minsum'],
-  };
-}
+// Every layout worth trying for a picture, in try order. Few-colour
+// pictures only get the two palette orders (a monochrome one also gets its
+// grey layout); anything else gets one direct layout with the full set of
+// filter plans.
+function candidateForms(px: Uint8Array): Layout[] {
+  const { solid, gray, swatches } = survey(px);
+  const layouts: Layout[] = [];
+  if (swatches !== null) {
+    layouts.push(paletted(px, swatches, false));
+    layouts.push(paletted(px, swatches, true));
+    if (!gray) return layouts;
+  } // palette layouts first
+  const key = solid ? null : loneClearValue(px, gray);
+  let ct = 0;
+  let trns = null as Uint8Array | null;
+  if (gray) {
+    ct = solid || key !== null ? 0 : 4;
+    if (key !== null) {
+      trns = Uint8Array.of(0, key);
+    } // grey key
+  } else { // colour picture
+    ct = solid || key !== null ? 2 : 6;
+    if (key !== null) {
+      trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
+    } // rgb key
+  } // direct layout kind
+  const perType: Record<number, number> = { 0: 1, 2: 3, 4: 2, 6: 4 };
+  layouts.push({
+    ct,
+    bpp: perType[ct]!,
+    data: extractChannels(px, ct),
+    pal: null,
+    trns,
+    plans: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'],
+  }); // direct layout added
+  return layouts;
+} // layouts listed
 
-function channelSamples(rgba: Uint8Array, ct: number): Uint8Array {
-  const n = rgba.length >>> 2;
-  const ch = ct === 0 ? 1 : ct === 4 ? 2 : ct === 2 ? 3 : 4;
-  if (ct === 6) return rgba;
-  const out = new Uint8Array(n * ch);
-  for (let i = 0, d = 0, s = 0; i < n; i++, d += 4, s += ch) {
-    if (ct === 0) out[s] = rgba[d];
-    else if (ct === 4) { out[s] = rgba[d]; out[s + 1] = rgba[d + 3]; }
-    else { out[s] = rgba[d]; out[s + 1] = rgba[d + 1]; out[s + 2] = rgba[d + 2]; }
-  }
-  return out;
-}
+// Bytes the sidecar chunks (PLTE, tRNS) add to a layout's total file size.
+function sidecarSize(layout: Layout): number {
+  const palCost = layout.pal === null ? 0 : 12 + layout.pal.length;
+  const trnsCost = layout.trns === null ? 0 : 12 + layout.trns.length;
+  return palCost + trnsCost;
+} // sidecar total
 
-function formsOf(rgba: Uint8Array): Form[] {
-  const { opaque, grey, colours } = analyse(rgba);
-  const forms: Form[] = [];
-  if (colours !== null) {
-    forms.push(paletteForm(rgba, colours, 'count'));
-    forms.push(paletteForm(rgba, colours, 'luminance'));
-    if (!grey) return forms;
-  }
-  const key = opaque ? null : transparentKey(rgba, grey);
-  let ct: number;
-  let trns: Uint8Array | null = null;
-  if (grey) {
-    ct = opaque || key !== null ? 0 : 4;
-    if (key !== null) trns = Uint8Array.of(0, key);
-  } else {
-    ct = opaque || key !== null ? 2 : 6;
-    if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
-  }
-  const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct]!;
-  forms.push({
-    colourType: ct, bpp, samples: channelSamples(rgba, ct), plte: null, trns,
-    filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'],
-  });
-  return forms;
-}
+type Scored = { layout: Layout; raw: Uint8Array; l6: number; brute?: boolean };
 
-// ---------------------------------------------------------------- encode one
+// Squeeze one picture: screen every layout and filter plan at level 6,
+// keep the few within five percent of the best, re-pick the winning
+// layout's row filters by true cost, then squeeze the survivors at level 9
+// under both memory levels and both strategies and keep the smallest file.
+function squeeze(px: Uint8Array, w: number, h: number): Uint8Array {
+  const layouts = candidateForms(px);
+  const scored: Scored[] = [];
+  for (const layout of layouts) {
+    for (const plan of layout.plans) {
+      if (plan === 'brute') continue;
+      const raw = filterAll(layout.data, w, h, layout.bpp, plan);
+      const z = zlib.deflateSync(raw, { level: 6, memLevel: 8, strategy: zlib.constants.Z_DEFAULT_STRATEGY });
+      scored.push({ layout, raw, l6: z.length + sidecarSize(layout) });
+    } // plans of one layout
+  } // screening pass
+  scored.sort((a, b) => a.l6 - b.l6);
+  const bestL6 = scored[0].l6;
+  const shortlist = scored.filter((c) => c.l6 <= bestL6 * 1.05).slice(0, 3);
+  const head = scored[0].layout;
+  const bruteRaw = filterAll(head.data, w, h, head.bpp, 'brute');
+  const bruteL6 = zlib.deflateSync(bruteRaw, { level: 6, memLevel: 8, strategy: zlib.constants.Z_DEFAULT_STRATEGY }).length + sidecarSize(head);
+  const finals: Scored[] = [...shortlist];
+  if (bruteL6 <= bestL6 * 1.05) finals.push({ layout: head, raw: bruteRaw, l6: bruteL6, brute: true });
+  let smallestTotal = Number.POSITIVE_INFINITY;
+  let bestOne: Scored | null = null;
+  let bestStream: Buffer | null = null;
+  const ranked = finals.slice().sort((a, b) => a.l6 - b.l6);
+  for (const entry of finals) {
+    const wide = entry.brute === true || ranked.indexOf(entry) < 2;
+    const variants = [
+      { memLevel: 8, strategy: zlib.constants.Z_DEFAULT_STRATEGY },
+      { memLevel: 8, strategy: zlib.constants.Z_FILTERED },
+    ]; // level 9 variants
+    if (wide) {
+      variants.push({ memLevel: 9, strategy: zlib.constants.Z_DEFAULT_STRATEGY }, { memLevel: 9, strategy: zlib.constants.Z_FILTERED });
+    } // the best few also try the deeper memory level
+    for (const opt of variants) {
+      const z = zlib.deflateSync(entry.raw, { level: 9, memLevel: opt.memLevel, strategy: opt.strategy });
+      const total = z.length + sidecarSize(entry.layout);
+      if (total >= smallestTotal) continue;
+      smallestTotal = total;
+      bestOne = entry;
+      bestStream = z;
+    } // level 9 variants
+  } // finalists
+  const win = bestOne!.layout;
+  return buildPng(w, h, win.ct, win.pal, win.trns, bestStream!);
+} // picture squeezed
 
-const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: zlibConstants.Z_DEFAULT_STRATEGY };
-
-function overhead(form: Form): number {
-  return (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
-}
-
-function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Array {
-  const forms = formsOf(rgba);
-  // Phase 1: screen every form x filter choice (except brute) at level 6.
-  // Level 6 misranks candidates for a level-9 final, so keep the top few
-  // (within 5% of the best) instead of only the winner.
-  interface Candidate { form: Form; raw: Uint8Array; l6: number; brute?: boolean }
-  const cands: Candidate[] = [];
-  for (const form of forms) {
-    for (const choice of form.filters) {
-      if (choice === 'brute') continue;
-      const raw = filterSamples(form.samples, width, height, form.bpp, choice);
-      const z = deflateSync(raw, SCREEN_OPTS);
-      cands.push({ form, raw, l6: z.length + overhead(form) });
-    }
-  }
-  cands.sort((a, b) => a.l6 - b.l6);
-  const bestL6 = cands[0].l6;
-  const shortlist = cands.filter((c) => c.l6 <= bestL6 * 1.05).slice(0, 3);
-  // Phase 2: per-row true-cost (brute) filter choice on the winning form.
-  const bestForm = cands[0].form;
-  const bruteRaw = filterSamples(bestForm.samples, width, height, bestForm.bpp, 'brute');
-  const bruteL6 = deflateSync(bruteRaw, SCREEN_OPTS).length + overhead(bestForm);
-  const finals: Candidate[] = [...shortlist];
-  if (bruteL6 <= bestL6 * 1.05) finals.push({ form: bestForm, raw: bruteRaw, l6: bruteL6, brute: true });
-  // Phase 3: final deflate at level 9. Every shortlisted raw is tried with
-  // memLevel 8 under both strategies; the two best by level 6 plus the
-  // brute raw also get memLevel 9 under both strategies. Keep the smallest.
-  let bestTotal = Infinity;
-  let bestCand: Candidate | null = null;
-  let bestStream: Uint8Array | null = null;
-  const ranked = [...finals].sort((a, b) => a.l6 - b.l6);
-  for (const c of finals) {
-    const full = c.brute === true || ranked.indexOf(c) < 2;
-    const variants: { memLevel: number; strategy: number }[] = [
-      { memLevel: 8, strategy: zlibConstants.Z_DEFAULT_STRATEGY },
-      { memLevel: 8, strategy: zlibConstants.Z_FILTERED },
-    ];
-    if (full) {
-      variants.push(
-        { memLevel: 9, strategy: zlibConstants.Z_DEFAULT_STRATEGY },
-        { memLevel: 9, strategy: zlibConstants.Z_FILTERED },
-      );
-    }
-    for (const v of variants) {
-      const z = deflateSync(c.raw, { level: 9, memLevel: v.memLevel, strategy: v.strategy });
-      const total = z.length + overhead(c.form);
-      if (total < bestTotal) {
-        bestTotal = total;
-        bestCand = c;
-        bestStream = new Uint8Array(z.buffer, z.byteOffset, z.length);
-      }
-    }
-  }
-  const bestFormFinal = bestCand!.form;
-  return assemblePng(width, height, bestFormFinal.colourType, bestFormFinal.plte, bestFormFinal.trns, bestStream!);
-}
-
-// ---------------------------------------------------------------- main
-
-const ids = readdirSync(INPUT_DIR).sort();
-for (const id of ids) {
-  const image = decodePng(new Uint8Array(readFileSync(join(INPUT_DIR, id, 'image.png'))));
-  mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
-  writeFileSync(join(OUTPUT_DIR, id, 'image.png'), encodeImage(image.rgba, image.width, image.height));
-}
+for (const id of fs.readdirSync(inRoot).sort()) {
+  const pic = readPng(new Uint8Array(fs.readFileSync(path.join(inRoot, id, 'image.png'))));
+  fs.mkdirSync(path.join(outRoot, id), { recursive: true });
+  fs.writeFileSync(path.join(outRoot, id, 'image.png'), squeeze(pic.px, pic.w, pic.h));
+} // whole set
